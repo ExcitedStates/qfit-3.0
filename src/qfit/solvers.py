@@ -168,16 +168,58 @@ class CVXPYSolver(QPSolver, MIQPSolver):
         self._objective_value = 0
         self.weights = None
 
+    def _gram_matrix(self):
+        """Pairwise inner products of the model densities, ρ_model.T ρ_model."""
+        if getattr(self, "_gram", None) is None:
+            self._gram = self.models @ self.models.T
+        return self._gram
+
     def find_redundant_conformers(self, threshold=1e-6):
-        for i in range(self.nconformers):
-            if i in self.redundant_indices:
+        """Find redundant conformers.
+
+        Conformer j is redundant if an earlier, non-redundant conformer i < j
+        has a model density vector within L2 distance `threshold` of it.
+
+        Squared distances are obtained from the Gram matrix,
+            ||m_i - m_j||^2 = G_ii + G_jj - 2 G_ij,
+        which costs O(n^2) once G is known (G is needed for the QP anyway).
+        Because that expression suffers from cancellation, it is only used as
+        a generous prefilter; every candidate pair is confirmed exactly.
+        """
+        threshold_sq = threshold * threshold
+        n = self.nconformers
+        self.valid_indices = []
+        self.redundant_indices = []
+        if n == 0:
+            return
+
+        gram = self._gram_matrix()
+        sq_norms = np.diag(gram).copy()
+        # Candidate pairs (i < j), computed in row blocks to bound memory.
+        candidates = [None] * n
+        block = 1024
+        for start in range(0, n, block):
+            rows = slice(start, min(start + block, n))
+            norm_sum = sq_norms[rows, None] + sq_norms[None, :]
+            dist_sq = norm_sum - 2 * gram[rows]
+            close = dist_sq <= threshold_sq + 1e-8 * norm_sum
+            for offset, row in enumerate(close):
+                i = start + offset
+                candidates[i] = np.flatnonzero(row[i + 1:]) + i + 1
+
+        redundant = np.zeros(n, dtype=bool)
+        for i in range(n):
+            if redundant[i]:
                 continue
             self.valid_indices.append(i)
-            for j in range(i + 1, self.nconformers):
-                if j in self.redundant_indices:
+            for j in candidates[i]:
+                if redundant[j]:
                     continue
-                if np.linalg.norm(self.models[i] - self.models[j]) < threshold:
-                    self.redundant_indices.append(j)
+                diff = self.models[j] - self.models[i]
+                if diff @ diff < threshold_sq:
+                    redundant[j] = True
+
+        self.redundant_indices = np.flatnonzero(redundant).tolist()
         assert len(self.valid_indices) + len(self.redundant_indices) == self.nconformers
 
     def compute_quadratic_coeffs(self):
@@ -186,21 +228,13 @@ class CVXPYSolver(QPSolver, MIQPSolver):
         #         q = self.lin_obj  = - ρ_model.T ρ_obs
         # note that ρ_model is the transpose of self.models
         self.find_redundant_conformers()
-        self.quad_obj = (
-            self.models[self.valid_indices] @ self.models[self.valid_indices].T
-        )
-        self.lin_obj = -1 * self.models[self.valid_indices] @ self.target
+        valid = np.asarray(self.valid_indices, dtype=int)
+        self.quad_obj = self._gram_matrix()[np.ix_(valid, valid)]
+        self.lin_obj = -1 * self.models[valid] @ self.target
 
     def construct_weights(self):
-        self.weights = []
-        j = 0
-        for i in range(self.nconformers):
-            if i in self.redundant_indices:
-                self.weights.append(0)
-            else:
-                self.weights.append(self._weights[j])
-                j += 1
-        self.weights = np.array(self.weights)
+        self.weights = np.zeros(self.nconformers)
+        self.weights[self.valid_indices] = self._weights
         self.objective_value = self._objective_value
         assert len(self.weights) == self.nconformers
 
@@ -270,7 +304,7 @@ class CVXPYSolver(QPSolver, MIQPSolver):
         # output correlations coefficient between INPUT MODEL density and target density 
         if self.in_model is not None and self.in_model.size > 0:
             input_corr = np.corrcoef(self.in_model, self.target)[0, 1]
-            print(f"RSCC for comparision model: {input_corr}")
+            print(f"RSCC for comparison model: {input_corr}")
             
         self.construct_weights()
 

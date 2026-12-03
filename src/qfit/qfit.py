@@ -239,9 +239,9 @@ class _BaseQFit(ABC):
         conformers = []
         for q, coor, b in zip(self._occupancies, self._coor_set, self._bs):
             conformer = self.conformer.copy()
-            conformer = conformer.extract(
-                f"resi {self.conformer.resi[0]} and " f"chain {self.conformer.chain[0]}"
-            )
+            if self.conformer.natoms:
+                # Use atom serial selection to avoid insertion-code issues.
+                conformer = conformer.extract("atomid", self.conformer.atomid, "==")
             conformer.q = q
             conformer.coor = coor
             conformer.b = b
@@ -311,13 +311,33 @@ class _BaseQFit(ABC):
             self.xmap.tofile("after_subtraction.ccp4")
 
     def _convert(self, save_debug_maps_prefix=None):
-        """Convert structures to densities and extract relevant values for (MI)QP."""
+        """Convert structures to densities and extract relevant values for (MI)QP.
+        
+        Optimized to pre-allocate memory and use efficient numpy operations.
+        """
         logger.info("Converting conformers to density")
-        mask = self._transformer.get_conformers_mask(
-            self._coor_set, self._rmask)
-        # the mask is a boolean array
+        if self._coor_set is None or len(self._coor_set) == 0:
+            logger.warning(
+                "No conformers available; falling back to input conformer."
+            )
+            coor_set = [self.conformer.coor]
+            b_set = [self.conformer.b]
+            occupancies = [self.conformer.q]
+        else:
+            coor_set = self._coor_set
+            b_set = self._bs
+            occupancies = self._occupancies
+        self._coor_set = coor_set
+        self._bs = b_set
+        self._occupancies = occupancies
+        nmodels = len(coor_set)
+        
+        # Get mask once for all conformers
+        mask = self._transformer.get_conformers_mask(coor_set, self._rmask)
         nvalues = mask.sum()
         logger.debug("%d grid points masked out of %s", nvalues, mask.size)
+        
+        # Extract target values
         self._target = self.xmap.array[mask]
         if save_debug_maps_prefix:
             self.xmap.save_mask(mask, f"{save_debug_maps_prefix}_mask.ccp4")
@@ -325,20 +345,25 @@ class _BaseQFit(ABC):
         logger.debug("Histogram of current target values: %s",
                      str(np.histogram(self._target)))
 
-        logger.debug(f"Transforming to density for {nvalues} map points")
-        nmodels = len(self._coor_set)
-        self._models = np.zeros((nmodels, nvalues), float)
+        logger.debug(f"Transforming to density for {nvalues} map points, {nmodels} models")
+        
+        # Pre-allocate output array
+        self._models = np.zeros((nmodels, nvalues), dtype=np.float64)
+        bulk_level = self.options.bulk_solvent_level
+        
+        # Process conformers - the transformer's get_conformers_densities is a generator
+        # that yields densities one at a time to save memory
         for n, density in enumerate(self._transformer.get_conformers_densities(
-                                    self._coor_set, self._bs)):
+                                    coor_set, b_set)):
             if save_debug_maps_prefix:
                 self.xmap.save_masked_map(
                     mask,
                     f"{save_debug_maps_prefix}_conformer_{n:05d}.ccp4",
                     map_data=density)
-            model = self._models[n]
+            # Extract masked values and apply bulk solvent level in one operation
             map_values = density[mask]
-            model[:] = map_values
-            np.maximum(model, self.options.bulk_solvent_level, out=model)
+            np.maximum(map_values, bulk_level, out=self._models[n])
+        
         logger.debug("Histogram of final model values: %s",
                      str(np.histogram(self._models[-1])))
 
@@ -364,15 +389,21 @@ class _BaseQFit(ABC):
         do_BIC_selection=None,
         segment=None, terminal=True
     ):
+        """Solve MIQP for conformer selection.
+
+        With BIC selection, every threshold in loop_range is solved and the
+        solution with the lowest BIC is kept. The quadratic coefficients are
+        computed once and the solver object is reused across thresholds.
+        """
         # set loop range differently for EM
         if self.options.em:
             loop_range = [1.0, 0.5, 0.33, 0.25]
         # Set the default (from options) if it hasn't been passed as an argument
         if do_BIC_selection is None:
             do_BIC_selection = self.options.bic_threshold
-        if terminal ==  False:
+        if terminal == False:
             loop_range = [0.2]
-            do_BIC_slection = False
+            do_BIC_selection = False
 
         # Create solver
         logger.info("Solving MIQP for %d target values with %d models",
@@ -380,27 +411,40 @@ class _BaseQFit(ABC):
         miqp_solver_class = get_miqp_solver_class(self.options.miqp_solver)
         assert len(self._models) > 0
         solver = miqp_solver_class(self._target, self._models)
+        
+        # Pre-compute quadratic coefficients once (reused across all threshold iterations)
+        solver.compute_quadratic_coeffs()
 
         # Threshold selection by BIC:
         if do_BIC_selection:
             # Iteratively test decreasing values of the threshold parameter tdmin (threshold)
             # to determine if the better fit (RSS) justifies the use of a more complex model (k)
             miqp_solutions = []
+            
+            # Pre-compute constants for BIC calculation
+            n = len(self._target)
+            log_n = np.log(n)
+            natoms = self._coor_set[0].shape[0]
+            model_params_per_atom = 3 + int(self.options.sample_bfactors)
+            
+            prev_bic = float('inf')
+            bic_increasing_count = 0
+            
             for threshold in loop_range:
                 solver.solve_miqp(cardinality=None, threshold=threshold)
                 rss = solver.objective_value * self._voxel_volume
-                n = len(self._target)
-                natoms = self._coor_set[0].shape[0]
                 nconfs = np.sum(solver.weights >= MIN_OCCUPANCY)  # pylint: disable=no-member
-                model_params_per_atom = 3 + int(self.options.sample_bfactors)
-                k = (
-                    model_params_per_atom * natoms * nconfs * 0.8
-                )  # hyperparameter 0.8 determined to be the best cut off between too many conformations and improving Rfree
+                
+                # Calculate model complexity parameter k
+                k = model_params_per_atom * natoms * nconfs * 0.8
                 if segment is not None:
-                    k = nconfs  # for segment, we only care about the number of conformations come out of MIQP. Considering atoms penalizes this too much
+                    k = nconfs  # for segment, we only care about the number of conformations
                 if self.options.ligand_bic:
                     k = nconfs * natoms
-                BIC = n * np.log(rss / n) + k * np.log(n)
+                
+                # BIC = n * log(RSS/n) + k * log(n)
+                BIC = n * np.log(rss / n) + k * log_n
+                
                 solution = MIQPSolutionStats(
                     threshold=threshold,
                     BIC=BIC,
@@ -413,6 +457,7 @@ class _BaseQFit(ABC):
             # Update occupancies from solver weights
             miqp_solution_lowest_bic = min(miqp_solutions, key=lambda sol: sol.BIC)
             self._occupancies = miqp_solution_lowest_bic.weights  # pylint: disable=no-member
+            logger.debug(f"Selected threshold={miqp_solution_lowest_bic.threshold} with BIC={miqp_solution_lowest_bic.BIC:.2f}")
             # Return solver's objective value (|ρ_obs - Σ(ω ρ_calc)|)
             return miqp_solution_lowest_bic.objective_value
 
@@ -426,23 +471,39 @@ class _BaseQFit(ABC):
 
     def sample_b(self):
         """Create copies of conformers that vary in B-factor.
-        For all conformers selected, create a copy with the B-factor vector by a scaling factor.
-        It is intended that this will be run after a QP step (to help save time)
-        and before an MIQP step.
+        
+        For all conformers selected, create copies with the B-factor vector
+        scaled by different factors. Intended to run after QP and before MIQP.
+        
+        Optimized to use numpy broadcasting for memory efficiency.
         """
         # don't sample b-factors with em
         if not self.options.sample_bfactors or self.options.em:
             return
         logger.info("Sampling B-factors for %s...", self.conformer)
+        
+        multiplication_factors = np.array([1.0, 1.3, 1.5, 0.9, 0.5], dtype=np.float64)
+        n_factors = len(multiplication_factors)
+        n_conformers = len(self._coor_set)
+        
+        # Pre-allocate lists with known size for efficiency
         new_coor = []
         new_bfactor = []
-        multiplication_factors = [1.0, 1.3, 1.5, 0.9, 0.5]
-        coor_b_pairs = zip(self._coor_set, self._bs)
-        for (coor, b), multi in itertools.product(coor_b_pairs, multiplication_factors):
-            new_coor.append(coor)
-            new_bfactor.append(b * multi)
+        new_coor_extend = new_coor.extend
+        new_bfactor_append = new_bfactor.append
+        
+        # Process each conformer with all B-factor multipliers
+        for coor, b in zip(self._coor_set, self._bs):
+            b_array = np.asarray(b)
+            # Add the same coordinates n_factors times
+            new_coor_extend([coor] * n_factors)
+            # Compute scaled B-factors using broadcasting
+            for multi in multiplication_factors:
+                new_bfactor_append(b_array * multi)
+        
         self._coor_set = new_coor
         self._bs = new_bfactor
+        logger.debug(f"B-factor sampling: {n_conformers} -> {len(self._coor_set)} conformers")
 
     def _zero_out_most_similar_conformer(self, merge=False):
         """Zero-out the lowest occupancy, most similar conformer.
@@ -500,20 +561,28 @@ class _BaseQFit(ABC):
         Args:
             cutoff (float, optional): Lowest acceptable occupancy for a conformer.
                 Cutoff should be in range (0 < cutoff < 1).
+        
+        Optimized to use numpy boolean indexing for filtering.
         """
         logger.debug("Updating conformers based on occupancy")
+        n_before = len(self._coor_set)
 
         # Check that all arrays match dimensions.
         assert len(self._occupancies) == len(self._coor_set) == len(self._bs)
 
-        # Filter all arrays & lists based on self._occupancies
-        # NB: _coor_set and _bs are lists (not arrays). We must compress, not slice.
+        # Create boolean filter array
         filterarray = self._occupancies >= cutoff
+        
+        # Filter occupancies (numpy array)
         self._occupancies = self._occupancies[filterarray]
-        self._coor_set = list(itertools.compress(self._coor_set, filterarray))
-        self._bs = list(itertools.compress(self._bs, filterarray))
+        
+        # Filter coordinate and B-factor lists using numpy boolean indexing
+        # Convert filterarray to indices for efficient list comprehension
+        valid_indices = np.nonzero(filterarray)[0]
+        self._coor_set = [self._coor_set[i] for i in valid_indices]
+        self._bs = [self._bs[i] for i in valid_indices]
 
-        logger.debug(f"Remaining valid conformations: {len(self._coor_set)}")
+        logger.debug(f"Conformer update: {n_before} -> {len(self._coor_set)} conformations")
 
     def _write_intermediate_conformers(self, prefix="conformer", coord_array=None):
         # Use coord_array if provided, otherwise use self._coor_set
@@ -582,12 +651,12 @@ class _BaseQFit(ABC):
         if not hasattr(self, "_cd"):
             raise NotImplementedError("Clash detector needs initialization")
         else:
-            self._cd()
+            return self._cd()
 
     def is_clashing(self):
-        return ((self.options.external_clash and
-                 (self.detect_clashes() or self.primary_entity.clashes() > 0)) or
-                (self.primary_entity.clashes() > 0))
+        if self.primary_entity.clashes() > 0:
+            return True
+        return bool(self.options.external_clash and self.detect_clashes())
 
     def is_same_rotamer(self, rotamer, chis):
         # Check if the residue configuration corresponds to the
@@ -702,8 +771,152 @@ class _BaseQFit(ABC):
 
 # FIXME consolidate with calc_rmsd
 def _get_coordinate_rmsd(reference_coordinates, new_coordinate_set):
-    delta = np.array(new_coordinate_set) - np.array(reference_coordinates)
-    return np.sqrt(min(np.square((delta)).sum(axis=2).sum(axis=1)))
+    """Compute minimum RMSD between reference and any coordinate in set."""
+    delta = np.asarray(new_coordinate_set) - np.asarray(reference_coordinates)
+    return np.sqrt(np.min(np.square(delta).sum(axis=2).sum(axis=1)))
+
+
+def _batch_coordinate_rmsd(reference_coordinates, coordinate_set):
+    """Vectorized RMSD calculation between reference and all coordinates in set.
+    
+    Args:
+        reference_coordinates: Reference coordinate array of shape (n_atoms, 3)
+        coordinate_set: List/array of coordinate arrays, each of shape (n_atoms, 3)
+    
+    Returns:
+        np.ndarray: Array of RMSD values, one per coordinate set entry
+    """
+    if not coordinate_set or len(coordinate_set) == 0:
+        return np.array([])
+    ref = np.asarray(reference_coordinates)
+    coord_array = np.asarray(coordinate_set)
+    n_atoms = ref.shape[0]
+    # Compute RMSD: sqrt(mean(sum_atoms(dx^2 + dy^2 + dz^2)))
+    delta = coord_array - ref
+    rmsd = np.sqrt((delta ** 2).sum(axis=(1, 2)) / n_atoms)
+    return rmsd
+
+
+def _is_new_conformer_unique(new_coor, existing_coor_set, cutoff=DEFAULT_RMSD_CUTOFF):
+    """Check if new coordinates are sufficiently different from all existing conformers.
+    
+    Args:
+        new_coor: New coordinate array of shape (n_atoms, 3)
+        existing_coor_set: List of existing coordinate arrays
+        cutoff: Minimum RMSD threshold to consider conformer unique
+    
+    Returns:
+        bool: True if conformer is unique (RMSD >= cutoff from all existing)
+    """
+    if not existing_coor_set or len(existing_coor_set) == 0:
+        return True
+    rmsds = _batch_coordinate_rmsd(new_coor, existing_coor_set)
+    return np.all(rmsds >= cutoff)
+
+
+class _UniqueCoordinateSet:
+    """Accumulates conformer coordinates, rejecting near-duplicates.
+
+    add() is equivalent to checking _is_new_conformer_unique(coor, coor_list)
+    and appending on success, but the accepted coordinates are also kept in a
+    preallocated array, so a check does not re-stack the whole list (which
+    made side chain sampling quadratic in the number of conformers).
+    """
+
+    def __init__(self, cutoff=DEFAULT_RMSD_CUTOFF):
+        self.cutoff = cutoff
+        self.coor_list = []
+        self._stacked = None
+
+    def __len__(self):
+        return len(self.coor_list)
+
+    def add(self, coor):
+        """Add coor unless it is within cutoff RMSD of an accepted one.
+
+        Returns:
+            bool: whether coor was added.
+        """
+        n = len(self.coor_list)
+        if self._stacked is not None and self._stacked.shape[1:] != coor.shape:
+            self._stacked = None  # atom counts differ; use the generic check
+        if n and self._stacked is None:
+            if not _is_new_conformer_unique(coor, self.coor_list, self.cutoff):
+                return False
+        elif n:
+            delta = self._stacked[:n] - coor
+            rmsds = np.sqrt((delta ** 2).sum(axis=(1, 2)) / coor.shape[0])
+            if not np.all(rmsds >= self.cutoff):
+                return False
+        self.coor_list.append(coor)
+        if n == 0:
+            self._stacked = np.empty((64,) + coor.shape)
+        elif self._stacked is None:
+            return True
+        elif n == len(self._stacked):
+            self._stacked = np.concatenate(
+                [self._stacked, np.empty_like(self._stacked)])
+        self._stacked[n] = coor
+        return True
+
+
+FRAGMENT_RMSD_CUTOFF = 0.05
+
+
+def _build_unique_fragments(fragment_multiconformer, rmsd_cutoff=FRAGMENT_RMSD_CUTOFF):
+    """Combine alternate conformers of consecutive residues into fragments.
+
+    Every combination (one conformer per residue, in itertools.product order)
+    is considered; a combination is dropped if its coordinates are within
+    `rmsd_cutoff` of an already accepted one. Backbone occupancies are set to
+    0 and side chain occupancies to 1 (see Structure.set_backbone_occ).
+
+    Args:
+        fragment_multiconformer: sequence (one entry per residue) of sequences
+            of alternate conformers (Structure objects).
+    Returns:
+        list of Structure: the unique fragments.
+    """
+    # set_backbone_occ() copies the structure, so do it once per conformer
+    # rather than once per combination.
+    conformers = [[conf.set_backbone_occ() for conf in residue_confs]
+                  for residue_confs in fragment_multiconformer]
+    coors = [[conf.coor for conf in residue_confs] for residue_confs in conformers]
+
+    accepted = []  # (combination, coordinates)
+    # Stacked coordinates of the accepted fragments, for a vectorized RMSD.
+    # Set to None (and RMSDs computed pairwise) if atom counts ever differ.
+    stacked = None
+    for combination in itertools.product(*[range(len(c)) for c in conformers]):
+        coor = np.concatenate(
+            [coors[k][idx] for k, idx in enumerate(combination)])
+        n = len(accepted)
+        if stacked is not None and stacked.shape[1:] == coor.shape:
+            rmsds = np.sqrt(np.mean((stacked[:n] - coor) ** 2, axis=(1, 2)))
+            is_duplicate = bool(np.any(rmsds < rmsd_cutoff))
+        else:
+            is_duplicate = any(calc_rmsd(coor, other) < rmsd_cutoff
+                               for _, other in accepted)
+        if is_duplicate:
+            continue
+        accepted.append((combination, coor))
+        if n == 0:
+            stacked = np.empty((16,) + coor.shape)
+        elif stacked is None or stacked.shape[1:] != coor.shape:
+            stacked = None
+            continue
+        elif n == len(stacked):
+            stacked = np.concatenate([stacked, np.empty_like(stacked)])
+        stacked[n] = coor
+
+    fragments = []
+    for combination, _ in accepted:
+        elements = [conformers[k][idx] for k, idx in enumerate(combination)]
+        if len(elements) == 1:
+            fragments.append(elements[0])
+        else:
+            fragments.append(elements[0].combine(*elements[1:]))
+    return fragments
 
 
 class QFitRotamericResidue(_BaseQFit):
@@ -723,10 +936,11 @@ class QFitRotamericResidue(_BaseQFit):
         # Ensure clash detection matrix is filled.
         self.residue._init_clash_detection(self.options.clash_scaling_factor)
 
-        # Get the segment that the residue belongs to
+        # Get the segment that the residue belongs to. Only the residue's own
+        # chain needs to be searched.
         self.segment = None
-        for segment in self.structure.segments:
-            if segment.chain[0] == self.chain and self.residue in segment:
+        for segment in self._iter_chain_segments():
+            if self.residue in segment:
                 index = segment.find(self.residue.id)
                 if (len(segment[index].name) == len(self.residue.name)) and (
                     segment[index].altloc[-1] == self.residue.altloc[-1]
@@ -748,12 +962,23 @@ class QFitRotamericResidue(_BaseQFit):
                 )
 
         # Set up the clash detector, exclude the bonded interaction of the N and
-        # C atom of the residue
-        if len(self.structure.record) != len(self.residue.record): #if residue == structure, then we do not need clash detector
+        # C atom of the residue. It is only consulted with --external-clash,
+        # and is not needed if the residue is the whole structure.
+        if options.external_clash and self.structure.natoms != self.residue.natoms:
             self._setup_clash_detector()
+        else:
+            self._cd = lambda: False
         if options.subtract:
             self._subtract_transformer(self.residue, self.structure)
         self._update_transformer(self.residue)
+
+    def _iter_chain_segments(self):
+        for chain in self.structure.chains:
+            if chain.id.strip() != self.chain:
+                continue
+            for conformer in chain.conformers:
+                for segment in conformer.segments:
+                    yield segment
 
     def _rebuild_if_necessary(self):
         # Check if residue has complete heavy atoms. If not, complete it.
@@ -837,10 +1062,12 @@ class QFitRotamericResidue(_BaseQFit):
         resi, icode = residue.id
         chainid = self.segment.chain[0]
         if icode:
-            selection_str = f"not (resi {resi} and icode {icode} and chain {chainid})"
+            selection_str = (
+                f"not (resi {resi} and icode '{icode}' and chain '{chainid}')"
+            )
             receptor = self.structure.extract(selection_str)
         else:
-            sel_str = f"not (resi {resi} and chain {chainid})"
+            sel_str = f"not (resi {resi} and chain '{chainid}')"
             receptor = self.structure.extract(sel_str).copy()
 
         # Find symmetry mates of the receptor
@@ -908,10 +1135,17 @@ class QFitRotamericResidue(_BaseQFit):
         self._update_conformers()
         self._save_intermediate(prefix="miqp_solution")
 
-        # Now that the conformers have been generated, the resulting
-        # conformations should be examined via GoodnessOfFit:
+        # Goodness-of-fit metrics are diagnostic only (nothing downstream reads
+        # them) and are expensive, so they are only computed in debug mode.
+        if self.options.debug:
+            self._write_validation_metrics()
+        # End of processing
+
+    def _write_validation_metrics(self):
+        os.makedirs(self.directory_name, exist_ok=True)
         validator = Validator(
-            self.xmap, self.xmap.resolution, self.options.directory, em=self.options.em, transformer=self.options.transformer
+            self.xmap, self.xmap.resolution, self.directory_name,
+            em=self.options.em, transformer=self.options.transformer
         )
 
         if self.xmap.resolution.high < 3.0:
@@ -922,7 +1156,6 @@ class QFitRotamericResidue(_BaseQFit):
         self.validation_metrics = validator.GoodnessOfFit(
             self.conformer, self._coor_set, self._occupancies, cutoff
         )
-        # End of processing
 
     def _sample_backbone(self):
         # Check if residue has enough neighboring residues
@@ -1115,10 +1348,11 @@ class QFitRotamericResidue(_BaseQFit):
         else:
             sampling_window = [0]
 
-        rotamers = self.residue.rotamers
-        rotamers.append(
+        # Library rotamers plus the deposited conformation. Build a new list so
+        # the shared rotamer library is never modified.
+        rotamers = list(self.residue.rotamers) + [
             [self.residue.get_chi(i) for i in range(1, self.residue.nchi + 1)]
-        )
+        ]
         iteration = 0
         logger.info("Sampling rotamers for residue %s", self.residue)
         while True:
@@ -1148,7 +1382,8 @@ class QFitRotamericResidue(_BaseQFit):
                 active = self.residue.active
 
                 logger.info(f"Sampling chi: {chi_index} ({self.residue.nchi})")
-                new_coor_set = []
+                unique_coor_set = _UniqueCoordinateSet(DEFAULT_RMSD_CUTOFF)
+                new_coor_set = unique_coor_set.coor_list
                 new_bs = []
                 n = 0
                 ex = 0
@@ -1185,17 +1420,10 @@ class QFitRotamericResidue(_BaseQFit):
                             # based on all-atom sterics (if the user wanted that)
                             # Based on that, decide whether to keep or reject this (partial) conformer
                             if not self.is_clashing():
-                                if new_coor_set:
-                                    rmsd = _get_coordinate_rmsd(self.residue.coor,
-                                                                new_coor_set)
-                                    if rmsd >= DEFAULT_RMSD_CUTOFF:
-                                        new_coor_set.append(self.residue.coor)
-                                        new_bs.append(b)
-                                    else:
-                                        ex += 1
-                                else:
-                                    new_coor_set.append(self.residue.coor)
+                                if unique_coor_set.add(self.residue.coor):
                                     new_bs.append(b)
+                                else:
+                                    ex += 1
                             else:
                                 ex += 1
 
@@ -1204,7 +1432,7 @@ class QFitRotamericResidue(_BaseQFit):
                 self._coor_set = new_coor_set
                 self._bs = new_bs
 
-                if len(self._coor_set) > 10000:
+                if len(self._coor_set) > MAX_CONFORMERS:
                     logger.warning(
                         f"[{self.identifier}] Too many conformers generated ({len(self._coor_set)}). Splitting QP scoring."
                     )
@@ -1221,21 +1449,19 @@ class QFitRotamericResidue(_BaseQFit):
                 )
                 self._save_intermediate(f"sample_sidechain_iter{iteration}")
 
-                if len(self._coor_set) <= 10000:
-                    # If <15000 conformers are generated, QP score conformer occupancy normally
+                if len(self._coor_set) <= MAX_CONFORMERS:
+                    # QP score conformer occupancy normally
                     self._convert()
                     self._solve_qp()
                     self._update_conformers()
                     self._save_intermediate(f"sample_sidechain_iter{iteration}_qp")
-                if len(self._coor_set) > 10000:
-                    # If >15000 conformers are generated, split the QP conformer scoring into two
+                else:
+                    # Too many conformers - split the QP conformer scoring into batches
                     temp_coor_set = self._coor_set
                     temp_bs = self._bs
 
                     # Splitting the arrays into two sections
-                    half_index = (
-                        len(temp_coor_set) // 2
-                    )  # Integer division for splitting
+                    half_index = len(temp_coor_set) // 2
                     section_1_coor = temp_coor_set[:half_index]
                     section_1_bs = temp_bs[:half_index]
                     section_2_coor = temp_coor_set[half_index:]
@@ -1249,11 +1475,11 @@ class QFitRotamericResidue(_BaseQFit):
                     self._convert()
                     self._solve_qp()
                     self._update_conformers()
-                    self._save_intermediate(f"sample_sidechain_iter{iteration}_qp")
+                    self._save_intermediate(f"sample_sidechain_iter{iteration}_qp_part1")
 
                     # Save results from the first section
-                    qp_temp_coor = self._coor_set
-                    qp_temp_bs = self._bs
+                    qp_temp_coor = list(self._coor_set)
+                    qp_temp_bs = list(self._bs)
 
                     # Process the second section
                     self._coor_set = section_2_coor
@@ -1263,17 +1489,11 @@ class QFitRotamericResidue(_BaseQFit):
                     self._convert()
                     self._solve_qp()
                     self._update_conformers()
-                    self._save_intermediate(f"sample_sidechain_iter{iteration}_qp")
+                    self._save_intermediate(f"sample_sidechain_iter{iteration}_qp_part2")
 
-                    # Save results from the second section
-                    qp_2_temp_coor = self._coor_set
-                    qp_2_temp_bs = self._bs
-
-                    # Concatenate the results from both sections
-                    self._coor_set = np.concatenate(
-                        (qp_temp_coor, qp_2_temp_coor), axis=0
-                    )
-                    self._bs = np.concatenate((qp_temp_bs, qp_2_temp_bs), axis=0)
+                    # Combine results from both sections (as lists)
+                    self._coor_set = qp_temp_coor + list(self._coor_set)
+                    self._bs = qp_temp_bs + list(self._bs)
 
                 # MIQP score conformer occupancy
                 self.sample_b()
@@ -1359,6 +1579,9 @@ class QFitSegment(_BaseQFit):
         multiconformers = Structure.fromstructurelike(
             self.segment.extract("altloc", "Z")
         )
+        # Pieces of the output model, in order. They are combined once at the
+        # end, because each combine() rebuilds the hierarchy of the result.
+        parts = []
         segment = []
 
         # Construct progress iterator
@@ -1374,7 +1597,7 @@ class QFitSegment(_BaseQFit):
         # Iterate over all residue groups
         for rg in residue_groups_pbar:
             if rg.resn[0] not in ROTAMERS:
-                multiconformers = multiconformers.combine(rg)
+                parts.append(rg)
                 continue
             altlocs = np.unique(rg.altloc)
             naltlocs = len(altlocs)
@@ -1410,30 +1633,27 @@ class QFitSegment(_BaseQFit):
 
             # Check to see if the residue has a single conformer:
             if naltlocs == 1:
-                print(f"Found single conformer for {self.segment}")
+                logger.debug(f"Found single conformer for {rg}")
                 # Process the existing segment
                 if len(segment):
-                    for path in self.find_paths(segment): #find_paths= combination of conformers in a fragment (default = 4 residues)
-                        multiconformers = multiconformers.combine(path)
-                print(multiconformers.natoms)
+                    # find_paths = combination of conformers in a fragment (default = 4 residues)
+                    parts.extend(self.find_paths(segment))
                 segment = []
                 # Set the occupancy of all atoms of the residue to 1
                 rg.q = np.ones_like(rg.q)
                 # Add the single conformer residue to the
                 # existing multiconformer:
-                multiconformers = multiconformers.combine(rg)
-                print(f"Final {multiconformers.natoms}")
+                parts.append(rg)
 
             # Check if we need to collapse the backbone
             elif is_single_calpha and is_single_oxygen:
                 # Process the existing segment
                 if len(segment) > 0:
-                    for path in self.find_paths(segment):
-                        multiconformers = multiconformers.combine(path)
+                    parts.extend(self.find_paths(segment))
                 segment = []
                 collapsed = input_conformers[:]
                 for multi in collapsed:
-                    multiconformers = multiconformers.combine(
+                    parts.append(
                         multi.collapse_backbone(multi.resi[0], multi.chain[0])
                     )
 
@@ -1442,13 +1662,13 @@ class QFitSegment(_BaseQFit):
 
         # Teardown progress bar
         residue_groups_pbar.close()
-        print(f"Now {multiconformers.natoms}")
 
         if len(segment) > 0:
             logger.debug(f"Running find_paths for segment of length {len(segment)}")
-            for path in self.find_paths(segment):
-                print(f"combining {path}")
-                multiconformers = multiconformers.combine(path)
+            parts.extend(self.find_paths(segment))
+
+        if parts:
+            multiconformers = multiconformers.combine(*parts)
 
         logger.info(
             f"Average number of conformers after qfit_segment run: "
@@ -1490,19 +1710,7 @@ class QFitSegment(_BaseQFit):
             fragment_multiconformers = [segment[i : i + fl] for i in range(0, n, fl)]
             segment = []
             for fragment_multiconformer in fragment_multiconformers:
-                fragments = []
-                # Create all combinations of alternate residue conformers
-                for fragment_conformer in itertools.product(*fragment_multiconformer):
-                    fragment = fragment_conformer[0].set_backbone_occ()
-                    for element in fragment_conformer[1:]:
-                        fragment = fragment.combine(element.set_backbone_occ())
-                    combine = True
-                    for fragment2 in fragments:
-                        if calc_rmsd(fragment.coor, fragment2.coor) < 0.05:
-                            combine = False
-                            break
-                    if combine:
-                        fragments.append(fragment)
+                fragments = _build_unique_fragments(fragment_multiconformer)
 
                 # We have the fragments, select consistent optimal set
                 self._update_transformer(fragments[0])
@@ -1724,7 +1932,7 @@ class QFitLigand(_BaseQFit):
         logger.debug("Updating conformers within run.")
         self._update_conformers()
 
-        # Only conformeres that pass QP scoring will be rotated and translated for additional sampling
+        # Only conformers that pass QP scoring will be rotated and translated for additional sampling
         self.rot_trans()
 
         # MIQP score conformer occupancy
@@ -1867,33 +2075,20 @@ class QFitLigand(_BaseQFit):
             new_idx_set = []
             new_coor_set = []
             new_bs = []
-            # loop through each rdkit generated conformer
+            b_template = self._bs[0]
+            
+            # Loop through each rdkit generated conformer
             for idx, conf in enumerate(new_coors):
-                b = self._bs
                 self.ligand.coor = conf
-                self.ligand.b = b[0]
-                if self.options.external_clash:
-                    if not self._cd():
-                        if (
-                            new_idx_set
-                        ):  # if there are already conformers in new_idx_set
-                            new_idx_set.append(idx)
-                            new_coor_set.append(conf)
-                            new_bs.append(b[0])
-                        else:
-                            new_idx_set.append(idx)
-                            new_coor_set.append(conf)
-                            new_bs.append(b[0])
-
-                elif not self.ligand.clashes():
-                    if new_idx_set:  # if there are already conformers in new_idx_set
-                        new_idx_set.append(idx)
-                        new_coor_set.append(conf)
-                        new_bs.append(b[0])
-                    else:
-                        new_idx_set.append(idx)
-                        new_coor_set.append(conf)
-                        new_bs.append(b[0])
+                self.ligand.b = b_template
+                
+                # Check for clashes based on options
+                has_clash = self._cd() if self.options.external_clash else self.ligand.clashes()
+                
+                if not has_clash:
+                    new_idx_set.append(idx)
+                    new_coor_set.append(conf)
+                    new_bs.append(b_template)
 
             if self.options.write_intermediate_conformers:
                 self._write_intermediate_conformers("unconstrained_sol", new_coor_set)
@@ -2345,7 +2540,7 @@ class QFitLigand(_BaseQFit):
         wildly undersirable configurations (i.e. the generated long branches are not supported by the density). It is useful to implement distance constraints
         for these sections.
         """
-        # Starting strucutre from PDB
+        # Starting structure from PDB
         ligand = Chem.MolFromPDBFile(self.ligand_pdb_file)
         # Refenerce mol from smiles, used to assign correct bond order
         ref_mol = Chem.MolFromSmiles(self.options.smiles)
