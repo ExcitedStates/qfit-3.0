@@ -456,10 +456,17 @@ class QFitProtein:
                 # Load the multiconformer_residue.pdb file
                 fname = self._get_partial_model_path(residue)
                 if not os.path.exists(fname):
+                    # Sampling failed without writing a result (e.g. an
+                    # exception other than RuntimeError, or a killed worker).
+                    # Keep the input residue rather than leaving a gap.
                     logger.warning(
                         f"[{residue.shortcode}] Couldn't find {fname}! "
-                        "Will not be present in multiconformer_model.pdb!"
+                        "Keeping the input conformer for this residue."
                     )
+                    kept = Structure.fromstructurelike(residue.copy())
+                    kept.altloc = ""
+                    kept.q = 1.0
+                    residue_multiconformers.append(kept)
                     continue
                 residue_multiconformers.append(Structure.fromfile(fname))
 
@@ -631,10 +638,12 @@ def _run_qfit_residue(residue, structure, xmap, options, logqueue,
             structure_resi = structure_obj.extract("atomid", residue_obj.atomid, "==")
         return structure_resi
 
-    # Exit early if we have already run qfit for this residue
+    # Exit early if we have already run qfit for this residue. This is also
+    # where the fallbacks below write the input residue, so it must be the
+    # file that QFitProtein reads back (_get_partial_model_path).
     fname = os.path.join(options.directory,
                          residue.shortcode,
-                         "multiconformer_model.pdb")
+                         "multiconformer_residue.pdb")
     if os.path.exists(fname):
         logger.info(
             f"Residue {residue.shortcode}: {fname} already exists, using this checkpoint."

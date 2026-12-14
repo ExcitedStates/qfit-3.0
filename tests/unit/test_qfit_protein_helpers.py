@@ -265,3 +265,66 @@ class TestUniqueCoordinateSet(UnitBase):
         assert len(unique) == len(reference) < len(candidates)
         for a, b in zip(unique.coor_list, reference):
             assert a is b
+
+
+class TestFailedResiduesAreKept(UnitBase):
+    """A residue that qFit cannot sample must keep its input conformer instead
+    of disappearing from multiconformer_model2.pdb."""
+
+    def _setup(self, directory):
+        structure = Structure.fromfile(
+            self._get_file_path("GNNAFNS_single.pdb")).reorder()
+        options = QFitOptions()
+        options.directory = directory
+        options.structure = "GNNAFNS_single.pdb"
+        options.nproc = 1
+        qfit = QFitProtein(structure, None, options)
+        residues = _select_residues_to_run(structure)
+        return structure, options, qfit, residues
+
+    def test_setup_failure_writes_input_residue_where_it_is_read(self):
+        # QFitRotamericResidue raising during setup (e.g. "Unable to rebuild
+        # residue" for a truncated backbone): the input residue must be
+        # written to the file that QFitProtein reads back.
+        from unittest import mock
+        from qfit.command_line.qfit_protein import _run_qfit_residue
+        with tempfile.TemporaryDirectory() as d:
+            structure, options, qfit, residues = self._setup(d)
+            residue = residues[2]
+            backbone = qfit._build_backbone_coor_dict(residues)
+            with mock.patch("qfit.command_line.qfit_protein.QFitRotamericResidue",
+                            side_effect=RuntimeError("setup failed")), \
+                 mock.patch("qfit.command_line.qfit_protein.poolworker_setup_logging"):
+                _run_qfit_residue(residue, structure, None, options, None, backbone)
+            path = qfit._get_partial_model_path(residue)
+            assert os.path.exists(path)
+            kept = Structure.fromfile(path)
+            assert np.allclose(kept.coor, residue.coor)
+
+    def test_residue_without_result_is_kept_when_stitching(self):
+        # Any other failure (here an IndexError) leaves no result file; the
+        # stitched model must still contain the residue, unchanged.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            structure, options, qfit, residues = self._setup(d)
+            failing = residues[3].identifier_tuple
+
+            def fake_run(residue, structure, xmap, options, logqueue,
+                         backbone_coor_dict):
+                if residue.identifier_tuple == failing:
+                    raise IndexError("Index out of range.")
+                path = os.path.join(options.directory, residue.shortcode,
+                                    "multiconformer_residue.pdb")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                residue.tofile(path)
+
+            with mock.patch("qfit.command_line.qfit_protein._run_qfit_residue",
+                            side_effect=fake_run), \
+                 mock.patch.object(QFitProtein, "get_map_around_substructure",
+                                   return_value=None):
+                model = qfit._run_qfit_residue_parallel()
+            ids = lambda s: [(r.chain[0], r.resi[0]) for r in s.residues]
+            assert ids(model) == ids(structure)
+            kept = model.extract("resi", residues[3].resi[0], "==")
+            assert np.allclose(kept.coor, residues[3].coor)
+            assert np.all(kept.altloc == "") and np.allclose(kept.q, 1.0)
