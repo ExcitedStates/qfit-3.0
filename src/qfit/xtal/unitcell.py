@@ -67,7 +67,9 @@ class UnitCell:
             self.alpha,
             self.beta,
             self.gamma,
-            self.space_group.number,
+            # Pass the SpaceGroup itself: its number alone would give the
+            # standard setting (e.g. P 21 21 2 for P 2 21 21).
+            self.space_group,
         )
 
     @property

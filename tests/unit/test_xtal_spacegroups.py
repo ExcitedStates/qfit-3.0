@@ -108,3 +108,16 @@ class TestSpaceGroups(UnitBase):
             g1 = getSpaceGroup(name)
         with pytest.raises(Sorry):
             group = getSpaceGroup("ABC123")
+
+    def test_nonstandard_setting_kept(self):
+        # P 2 21 21 is space group 18 in a non-standard setting; rebuilding
+        # it from the number gives the standard setting, P 21 21 2.
+        from cctbx.sgtbx import space_group_info
+        group = getSpaceGroup("P 2 21 21")
+        assert group.number == 18
+        assert group.pdb_name == "P 2 21 21"
+        hall = group.to_cctbx().type().hall_symbol()
+        assert hall == space_group_info("P 2 21 21").type().hall_symbol()
+        assert hall != space_group_info("P 21 21 2").type().hall_symbol()
+        # an existing SpaceGroup is passed through unchanged
+        assert getSpaceGroup(group) is group

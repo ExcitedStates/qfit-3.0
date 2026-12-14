@@ -38,6 +38,19 @@ class TestUnitCell(unittest.TestCase):
         assert coords_frac[1] == pytest.approx(0.5, abs=0.0000001)
         assert coords_frac[2] == pytest.approx(0.5, abs=0.0000001)
 
+    def test_copy_keeps_nonstandard_setting(self):
+        # P 2 21 21 (non-standard setting of space group 18); copy() used to
+        # rebuild the group from its number, giving P 21 21 2.
+        uc = UnitCell(40, 50, 60, 90, 90, 90, "P 2 21 21")
+        uc2 = uc.copy()
+        symops = lambda u: sorted((tuple(op.R.ravel()), tuple(op.t))
+                                  for op in u.space_group.symop_list)
+        assert symops(uc2) == symops(uc)
+        assert symops(uc2) != symops(UnitCell(40, 50, 60, 90, 90, 90, "P 21 21 2"))
+        assert (uc2.space_group.to_cctbx().type().hall_symbol()
+                == uc.space_group.to_cctbx().type().hall_symbol())
+        assert list(uc2.abc) == list(uc.abc)
+
     def test_unit_cell_p6322(self):
         uc = UnitCell(40, 40, 60, 90, 90, 120, "P6322")
         assert uc.calc_v() == pytest.approx(0.8660254, abs=0.000001)

@@ -66,6 +66,7 @@ class SpaceGroup:
         crystal_system=None,
         pdb_name=None,
         symop_list=None,
+        cctbx_info=None,
     ):
         self.number = number
         self.num_sym_equiv = num_sym_equiv
@@ -75,6 +76,9 @@ class SpaceGroup:
         self.crystal_system = crystal_system
         self.pdb_name = pdb_name
         self.symop_list = symop_list
+        # The cctbx space_group_info this group was built from. It keeps the
+        # setting (e.g. P 2 21 21), which the number alone does not.
+        self._cctbx_info = cctbx_info
 
     def __repr__(self):
         return '"' + self.short_name + '"'
@@ -146,11 +150,15 @@ class SpaceGroup:
             short_name=str(cctbx_space_group_info).replace(" ", ""),
             point_group_name=f"PG{point_group_type}",
             crystal_system=group.crystal_system().upper(),
-            pdb_name=str(space_group_info),
+            pdb_name=str(cctbx_space_group_info),
             symop_list=symops,
+            cctbx_info=cctbx_space_group_info,
         )
 
     def to_cctbx(self):
+        # Rebuilding from the number would give the standard setting.
+        if self._cctbx_info is not None:
+            return self._cctbx_info
         return space_group_info(self.number)
 
     def as_cctbx_group(self):
@@ -161,6 +169,8 @@ def getSpaceGroup(name):
     """Returns the SpaceGroup instance for the given name. If the space group
     is not found, return the P1 space group as default.
     """
+    if isinstance(name, SpaceGroup):
+        return name
     try:
         return SpaceGroup.from_symbol(name)
     except RuntimeError as e:
