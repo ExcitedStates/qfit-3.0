@@ -143,7 +143,7 @@ def get_base_argparser(description,
         action="store_false",
         dest="expand_to_p1",
         default=None,
-        help="Disable P1 map expansion when map is already complete")
+        help="Disable P1 map expansion when map is already complete (default)")
 
     p.add_argument(
         "--waters-clash",
@@ -286,10 +286,11 @@ def load_and_scale_map(options, structure):
         label=options.label,
         transformer=map_transformer
     )
-    expand_to_p1 = options.expand_to_p1
-    if expand_to_p1 is None:
-        expand_to_p1 = map_transformer == "qfit"
-    xmap = xmap.canonical_unit_cell(expand_to_p1=expand_to_p1)
+    # Expand only maps that do not already cover the unit cell (unless forced
+    # with --expand-to-p1). Maps from map coefficients always do, and
+    # re-expanding them with extend_to_p1 misplaces density by up to a voxel
+    # whenever a symmetry operation does not map grid points onto grid points.
+    xmap = xmap.canonical_unit_cell(expand_to_p1=options.expand_to_p1)
 
     # Scale map based on input structure
     if options.scale is True:

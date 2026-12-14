@@ -286,6 +286,35 @@ class TestVolumeXmapIO(UnitBase):
         xmap2 = XMap.fromfile(MTZ, label="FWT,PHIFWT", transformer="cctbx")
         _validate_map(xmap2)
 
+    def test_load_and_scale_map_does_not_reexpand_complete_map(self):
+        # A map from map coefficients already covers the unit cell. Running
+        # the P1 expansion on it anyway misplaces density whenever a symmetry
+        # operation does not map grid points onto grid points, so it must
+        # only run when forced with --expand-to-p1.
+        from unittest import mock
+        from qfit.qfit import QFitOptions
+        from qfit.structure import Structure
+        from qfit.command_line.common_options import load_and_scale_map
+        mtz = self.make_tiny_fmodel_mtz()
+        structure = Structure.fromfile(self.TINY_PDB)
+        options = QFitOptions()
+        options.map = mtz
+        options.label = "FWT,PHIFWT"
+        options.transformer = "qfit"
+        options.transformer_map_coeffs = None
+        options.scale = False
+        reference = XMap.fromfile(mtz, label="FWT,PHIFWT", transformer="qfit")
+        assert reference.is_canonical_unit_cell()
+        expand = XMap._expand_to_p1_non_symmetric
+        with mock.patch.object(XMap, "_expand_to_p1_non_symmetric",
+                               autospec=True, side_effect=expand) as spy:
+            xmap = load_and_scale_map(options, structure)
+            assert spy.call_count == 0
+            assert np.array_equal(xmap.array, reference.array)
+            options.expand_to_p1 = True
+            load_and_scale_map(options, structure)
+            assert spy.call_count == 1
+
     def test_canonical_unit_cell(self):
         tmp_mtz = self.make_tiny_fmodel_mtz()
         xmap_mtz = XMap.fromfile(tmp_mtz, label="FWT,PHIFWT", transformer="cctbx")
